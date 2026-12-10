@@ -1,0 +1,12 @@
+﻿DISKDOCTOR - ISTRUZIONI
+=======================
+
+1. Estrai la cartella (tasto destro sullo zip > Estrai tutto).
+2. Doppio clic su "Avvia DiskDoctor.bat" e rispondi SI alla richiesta di Windows.
+3. Scegli il disco in alto e premi "Diagnosi completa automatica".
+4. Leggi il VERDETTO, poi premi "Applica correzioni selezionate" e riavvia il PC.
+
+Se Windows mostra "PC protetto da Windows": clic su "Ulteriori informazioni" > "Esegui comunque".
+
+Tutte le correzioni si annullano con "Ripristina impostazioni originali".
+I test in sola lettura non modificano nulla; il test di scrittura usa un file temporaneo che viene cancellato.
