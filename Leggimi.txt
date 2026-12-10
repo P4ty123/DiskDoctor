@@ -10,3 +10,7 @@ Se Windows mostra "PC protetto da Windows": clic su "Ulteriori informazioni" > "
 
 Tutte le correzioni si annullano con "Ripristina impostazioni originali".
 I test in sola lettura non modificano nulla; il test di scrittura usa un file temporaneo che viene cancellato.
+
+AGGIORNAMENTI: con la casella "Aggiornamenti automatici" (attiva di serie) DiskDoctor
+controlla a ogni avvio se c'e' una nuova versione e ti chiede se installarla.
+Puoi anche premere "Cerca e installa aggiornamenti" in qualsiasi momento.

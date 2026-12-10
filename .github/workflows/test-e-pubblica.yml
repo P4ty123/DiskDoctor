@@ -1,0 +1,91 @@
+name: Test e pubblicazione DiskDoctor
+
+on:
+  push:
+    paths:
+      - "DiskDoctor.ps1"
+      - "Avvia DiskDoctor.bat"
+      - "Leggimi.txt"
+      - ".github/workflows/test-e-pubblica.yml"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # serve per pubblicare la Release
+
+jobs:
+  test:
+    name: Test su ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Controllo sintassi (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $tok = $null; $errs = $null
+          [void][Management.Automation.Language.Parser]::ParseFile("$PWD\DiskDoctor.ps1", [ref]$tok, [ref]$errs)
+          if ($errs) { $errs | ForEach-Object { Write-Host "::error file=DiskDoctor.ps1,line=$($_.Extent.StartLineNumber)::$($_.Message)" }; exit 1 }
+          $bytes = [IO.File]::ReadAllBytes("$PWD\DiskDoctor.ps1")
+          if (-not ($bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)) { Write-Host '::error::DiskDoctor.ps1 deve essere UTF-8 con BOM (lettere accentate in PowerShell 5.1)'; exit 1 }
+          Write-Host 'Sintassi OK'
+
+      - name: Analisi statica (PSScriptAnalyzer, solo errori)
+        shell: powershell
+        run: |
+          if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) { Install-Module PSScriptAnalyzer -Force -Scope CurrentUser -SkipPublisherCheck }
+          $r = @(Invoke-ScriptAnalyzer -Path .\DiskDoctor.ps1 -Severity Error)
+          $r | Format-Table -AutoSize | Out-String -Width 250 | Write-Host
+          if ($r.Count -gt 0) { exit 1 }
+          Write-Host 'Nessun errore'
+
+      - name: Test funzionali (diagnosi, scansione, scrittura, correzioni, aggiornamenti)
+        shell: powershell
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File .\DiskDoctor.ps1 -Test
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::$LASTEXITCODE test falliti"; exit 1 }
+
+      - name: Salva il report dei test
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-test-${{ matrix.os }}
+          path: DiskDoctor_test_report.txt
+          if-no-files-found: ignore
+
+  pubblica:
+    name: Pubblica la nuova versione
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Imposta il numero di versione e crea DiskDoctor.zip
+        id: ver
+        run: |
+          base=$(grep -oP "^\\\$DDVersion = '\K[0-9]+\.[0-9]+" DiskDoctor.ps1)
+          ver="$base.${{ github.run_number }}"
+          sed -i "s/^\$DDVersion = '[0-9.]*'/\$DDVersion = '$ver'/" DiskDoctor.ps1
+          grep -q "^\$DDVersion = '$ver'" DiskDoctor.ps1
+          mkdir pacchetto
+          cp DiskDoctor.ps1 "Avvia DiskDoctor.bat" Leggimi.txt pacchetto/
+          (cd pacchetto && zip -9 ../DiskDoctor.zip *)
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: DiskDoctor ${{ steps.ver.outputs.version }}
+          make_latest: "true"
+          body: |
+            DiskDoctor ${{ steps.ver.outputs.version }} - superati tutti i test automatici su Windows Server 2022 e 2025.
+            Scarica DiskDoctor.zip, estrailo e avvia "Avvia DiskDoctor.bat".
+            Chi ha gia' DiskDoctor lo riceve dal pulsante "Cerca e installa aggiornamenti" (o in automatico all'avvio).
+            Commit: ${{ github.sha }}
+          files: DiskDoctor.zip

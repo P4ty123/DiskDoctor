@@ -2,10 +2,17 @@
 #  DiskDoctor - Analisi, test e riparazione dischi (SSD NVMe/SATA, HDD)
 #  Per Windows 10/11 - richiede privilegi di amministratore
 # =====================================================================
+param([switch]$Test)   # -Test: esegue i test automatici (usato da GitHub) invece di aprire la finestra
+
+# Versione: l'ultimo numero viene impostato automaticamente da GitHub a ogni pubblicazione
+$DDVersion = '1.0.0'
+$DDRepo    = 'P4ty123/DiskDoctor'
+$AppDir    = $PSScriptRoot
 
 # ---------- Auto-elevazione ad amministratore ----------
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    if ($Test) { Write-Host 'I test richiedono i privilegi di amministratore.'; exit 2 }
     Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$PSCommandPath`""
     exit
 }
@@ -813,6 +820,68 @@ $WorkerLibText = $WorkerLib.ToString()
 . $WorkerLib   # disponibile anche nell'interfaccia
 
 # =====================================================================
+#  AGGIORNAMENTI (dalle Release di GitHub, pubblicate solo se i test passano)
+# =====================================================================
+$UpdateLib = {
+    function Get-DDLatestRelease([string]$repo) {
+        try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+        try {
+            $r = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -UseBasicParsing -TimeoutSec 15 `
+                -Headers @{ 'User-Agent' = 'DiskDoctor-Updater'; 'Accept' = 'application/vnd.github+json' }
+        }
+        catch {
+            if ("$($_.Exception.Message)" -match '404') { throw 'Nessuna versione pubblicata su GitHub per ora.' }
+            throw
+        }
+        $asset = @($r.assets | Where-Object { $_.name -eq 'DiskDoctor.zip' }) | Select-Object -First 1
+        if (-not $asset) { throw "La versione $($r.tag_name) non contiene DiskDoctor.zip." }
+        $v = $null
+        if (-not [version]::TryParse(([string]$r.tag_name).TrimStart('v', 'V'), [ref]$v)) { throw "Versione non riconosciuta: $($r.tag_name)" }
+        return [pscustomobject]@{ Version = $v; Tag = [string]$r.tag_name; Url = [string]$asset.browser_download_url; Notes = [string]$r.body }
+    }
+    function Test-DDNewer([string]$latest, [string]$current) { return ([version]$latest -gt [version]$current) }
+    function Invoke-DDDownload([string]$url, [string]$dest) {
+        try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+        $old = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'
+        try { Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing -TimeoutSec 120 -Headers @{ 'User-Agent' = 'DiskDoctor-Updater' } }
+        finally { $ProgressPreference = $old }
+    }
+    # Estrae il pacchetto, controlla che il nuovo DiskDoctor.ps1 sia valido e sostituisce i file nella cartella del programma
+    function Install-DDUpdateFromZip([string]$zip, [string]$target) {
+        $tmp = Join-Path $env:TEMP ('DiskDoctor_update_' + [guid]::NewGuid().ToString('N'))
+        try {
+            Expand-Archive -Path $zip -DestinationPath $tmp -Force
+            $src = Get-ChildItem -Path $tmp -Recurse -Filter 'DiskDoctor.ps1' | Select-Object -First 1
+            if (-not $src) { throw 'Pacchetto non valido: manca DiskDoctor.ps1.' }
+            $tok = $null; $errs = $null
+            [void][Management.Automation.Language.Parser]::ParseFile($src.FullName, [ref]$tok, [ref]$errs)
+            if ($errs -and $errs.Count -gt 0) { throw ('Il nuovo DiskDoctor.ps1 contiene errori: ' + $errs[0].Message) }
+            $old = Join-Path $target 'DiskDoctor.ps1'
+            if (Test-Path $old) { Copy-Item $old (Join-Path $target 'DiskDoctor.ps1.precedente') -Force }
+            foreach ($f in (Get-ChildItem -Path $src.DirectoryName -File)) {
+                $dst = Join-Path $target $f.Name
+                Copy-Item -Path $f.FullName -Destination $dst -Force
+                Unblock-File -Path $dst -ErrorAction SilentlyContinue
+            }
+        }
+        finally { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+$UpdateLibText = $UpdateLib.ToString()
+. $UpdateLib
+
+$SettingsFile = Join-Path $env:ProgramData 'DiskDoctor\impostazioni.json'
+function Get-DDAutoUpdate {
+    try { if (Test-Path $SettingsFile) { $s = Get-Content $SettingsFile -Raw | ConvertFrom-Json; if ($null -ne $s.AutoUpdate) { return [bool]$s.AutoUpdate } } } catch { }
+    return $true
+}
+function Set-DDAutoUpdate([bool]$on) {
+    $dir = Split-Path $SettingsFile
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    @{ AutoUpdate = $on } | ConvertTo-Json | Set-Content -Path $SettingsFile -Encoding UTF8
+}
+
+# =====================================================================
 #  INTERFACCIA GRAFICA
 # =====================================================================
 $sync = [hashtable]::Synchronized(@{})
@@ -823,7 +892,7 @@ $bg = [Drawing.Color]::FromArgb(30, 32, 36); $panelBg = [Drawing.Color]::FromArg
 $fg = [Drawing.Color]::FromArgb(230, 230, 230); $accent = [Drawing.Color]::FromArgb(0, 120, 215)
 
 $form = New-Object Windows.Forms.Form
-$form.Text = 'DiskDoctor - Analisi e riparazione dischi'
+$form.Text = "DiskDoctor $DDVersion - Analisi e riparazione dischi"
 $form.Size = New-Object Drawing.Size(1180, 780)
 $form.MinimumSize = New-Object Drawing.Size(900, 600)
 $form.StartPosition = 'CenterScreen'
@@ -1013,6 +1082,57 @@ Add-Section 'Report'
     [Windows.Forms.MessageBox]::Show("Report salvato:`n$f", 'DiskDoctor') | Out-Null
 })
 
+# --- Sezione Aggiornamenti ---
+function Install-DDUpdate($rel) {
+    $lblStatus.Text = "Scarico DiskDoctor $($rel.Version)..."
+    $form.Cursor = [Windows.Forms.Cursors]::WaitCursor
+    try {
+        $zip = Join-Path $env:TEMP 'DiskDoctor_update.zip'
+        Invoke-DDDownload $rel.Url $zip
+        Install-DDUpdateFromZip $zip $AppDir
+        Remove-Item $zip -Force -ErrorAction SilentlyContinue
+    }
+    catch {
+        $form.Cursor = [Windows.Forms.Cursors]::Default; $lblStatus.Text = 'Aggiornamento non riuscito'
+        [Windows.Forms.MessageBox]::Show("Aggiornamento non riuscito:`n$($_.Exception.Message)`n`nIl programma attuale non e' stato modificato.", 'DiskDoctor') | Out-Null
+        return
+    }
+    $form.Cursor = [Windows.Forms.Cursors]::Default
+    [Windows.Forms.MessageBox]::Show("DiskDoctor aggiornato alla versione $($rel.Version).`nIl programma ora si riavvia.", 'DiskDoctor') | Out-Null
+    Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$(Join-Path $AppDir 'DiskDoctor.ps1')`""
+    $form.Close()
+}
+function Show-DDUpdateOffer($rel) {
+    $msg = "E' disponibile DiskDoctor $($rel.Version) (tu hai la $DDVersion).`n`nInstallarla ora? Il programma si riavviera' da solo."
+    if (Confirm-DD $msg) { Install-DDUpdate $rel }
+}
+function Start-DDUpdateCheck {
+    $sync.Update = $null; $sync.UpdateError = $null
+    $rs = [runspacefactory]::CreateRunspace(); $rs.Open()
+    $rs.SessionStateProxy.SetVariable('sync', $sync)
+    $rs.SessionStateProxy.SetVariable('Repo', $DDRepo)
+    $ps = [powershell]::Create(); $ps.Runspace = $rs
+    [void]$ps.AddScript($UpdateLibText + "`ntry { `$sync.Update = Get-DDLatestRelease `$Repo } catch { `$sync.UpdateError = `$_.Exception.Message }")
+    $script:UpdJob = @{ PS = $ps; RS = $rs; Handle = $ps.BeginInvoke() }
+}
+
+Add-Section "Aggiornamenti (versione $DDVersion)"
+[void](Add-Btn '  Cerca e installa aggiornamenti' 'Controlla su GitHub se esiste una versione piu recente (gia testata) e la installa con un clic.' {
+    $form.Cursor = [Windows.Forms.Cursors]::WaitCursor
+    try { $rel = Get-DDLatestRelease $DDRepo }
+    catch {
+        $form.Cursor = [Windows.Forms.Cursors]::Default
+        [Windows.Forms.MessageBox]::Show("Impossibile controllare gli aggiornamenti:`n$($_.Exception.Message)", 'DiskDoctor') | Out-Null
+        return
+    }
+    $form.Cursor = [Windows.Forms.Cursors]::Default
+    if (Test-DDNewer $rel.Version $DDVersion) { Show-DDUpdateOffer $rel }
+    else { [Windows.Forms.MessageBox]::Show("Hai gia' l'ultima versione ($DDVersion).", 'DiskDoctor') | Out-Null }
+})
+$cbAuto = Add-Check 'Aggiornamenti automatici (controlla all''avvio)' 'A ogni avvio DiskDoctor controlla se c''e una nuova versione e ti propone di installarla.'
+$cbAuto.Checked = (Get-DDAutoUpdate)
+$cbAuto.Add_CheckedChanged({ try { Set-DDAutoUpdate $cbAuto.Checked } catch { } })
+
 $btnRefresh.Add_Click({ Load-Disks })
 $btnStop.Add_Click({ [DD.Log]::Cancel = $true; [DD.Log]::Write('>> Interruzione richiesta... (alcune operazioni di Windows non sono interrompibili)') })
 
@@ -1020,6 +1140,16 @@ $btnStop.Add_Click({ [DD.Log]::Cancel = $true; [DD.Log]::Write('>> Interruzione 
 $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 250
 $timer.Add_Tick({
+    if ($script:UpdJob -and $script:UpdJob.Handle.IsCompleted) {
+        try { [void]$script:UpdJob.PS.EndInvoke($script:UpdJob.Handle) } catch { }
+        $script:UpdJob.PS.Dispose(); $script:UpdJob.RS.Dispose()
+        $script:UpdJob = $null   # azzerato prima di mostrare finestre (il timer continua a girare)
+        $rel = $sync.Update
+        if ($rel -and (Test-DDNewer $rel.Version $DDVersion)) {
+            if ($script:Job) { [DD.Log]::Write(">> E' disponibile DiskDoctor $($rel.Version): al termine premi 'Cerca e installa aggiornamenti'.") }
+            else { Show-DDUpdateOffer $rel }
+        }
+    }
     $lines = [DD.Log]::Drain()
     if ($lines.Count -gt 0) { $log.AppendText((($lines -join "`r`n") -replace "(?<!`r)`n", "`r`n") + "`r`n") }
     $p = [DD.Log]::Progress
@@ -1066,6 +1196,7 @@ $form.Add_Shown({
     [DD.Log]::Write('')
     [DD.Log]::Write('Consiglio: installa smartmontools (pulsante a sinistra) per dati SMART completi.')
     [DD.Log]::Write('Passa il mouse sopra ogni pulsante per una spiegazione.')
+    if ($cbAuto.Checked) { Start-DDUpdateCheck }
 })
 $form.Add_FormClosing({
     if ($script:Job) {
@@ -1074,6 +1205,131 @@ $form.Add_FormClosing({
     }
     $timer.Stop()
 })
+
+# =====================================================================
+#  TEST AUTOMATICI (DiskDoctor.ps1 -Test) - eseguiti da GitHub su Windows
+# =====================================================================
+if ($Test) {
+    $script:TestLines = New-Object System.Collections.ArrayList
+    $script:Fails = 0
+    function Out-TT([string]$s) { Write-Host $s; [void]$script:TestLines.Add($s) }
+    function Out-TTLog { foreach ($l in [DD.Log]::Drain()) { Out-TT ('    | ' + $l) } }
+    function Invoke-TT([string]$name, [scriptblock]$body) {
+        Out-TT ''; Out-TT ">>> TEST: $name"
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        try {
+            $msg = & $body
+            Out-TTLog
+            Out-TT ("[PASS] $name (" + [math]::Round($sw.Elapsed.TotalSeconds, 1) + " s)" + $(if ($msg) { " - $msg" } else { '' }))
+        }
+        catch {
+            Out-TTLog
+            $script:Fails++
+            Out-TT "[FAIL] $name - $($_.Exception.Message)"
+        }
+    }
+    function Assert-TT([bool]$cond, [string]$what) { if (-not $cond) { throw "verifica fallita: $what" } }
+
+    Out-TT "DiskDoctor $DDVersion - test automatici su $((Get-CimInstance Win32_OperatingSystem).Caption) / PowerShell $($PSVersionTable.PSVersion)"
+    $sysDisk = [int](Get-Partition -DriveLetter ($env:SystemDrive.TrimEnd(':'))).DiskNumber
+    Out-TT "Disco di sistema: $sysDisk"
+
+    Invoke-TT 'Motore C# compilato' {
+        Assert-TT ([bool]('DD.DiskTools' -as [type])) 'tipo DD.DiskTools'
+        Assert-TT ([bool]('DD.Log' -as [type])) 'tipo DD.Log'
+    }
+    Invoke-TT 'Interfaccia grafica costruita' {
+        Assert-TT ($form.Controls.Count -ge 4) 'pannelli principali'
+        $texts = @($flow.Controls | ForEach-Object { $_.Text.Trim() })
+        foreach ($t in @('Diagnosi completa automatica', 'Applica correzioni selezionate', 'Ripristina impostazioni originali', 'Cerca e installa aggiornamenti')) {
+            Assert-TT ($texts -contains $t) "pulsante '$t'"
+        }
+        "$($flow.Controls.Count) controlli"
+    }
+    Invoke-TT 'Elenco dischi' {
+        Load-Disks
+        Assert-TT ($cmbDisk.Items.Count -ge 1) 'almeno un disco'
+        "$($cmbDisk.Items.Count) dischi: " + ($cmbDisk.Items -join ' // ')
+    }
+    Invoke-TT 'Informazioni disco' { $pd = Invoke-DDInfo $sysDisk; Assert-TT ($null -ne $pd) 'disco trovato' }
+    Invoke-TT 'Salute SMART' { $s = Invoke-DDSmart $sysDisk; Assert-TT ($s -is [hashtable]) 'risultato SMART' }
+    Invoke-TT 'Registro eventi' { $c = Invoke-DDEvents $sysDisk 7; Assert-TT ($c -is [hashtable] -and $c.ContainsKey('Reset')) 'conteggi eventi' }
+    Invoke-TT 'Scansione superficie rapida (sola lettura)' {
+        $r = Invoke-DDSurface $sysDisk $false
+        Assert-TT ($r.BytesRead -gt 0) 'dati letti'
+        Assert-TT ($r.Errors -eq 0) 'nessun errore di lettura'
+        "$([math]::Round($r.AvgMBs)) MB/s"
+    }
+    Invoke-TT 'Diagnosi completa automatica' {
+        $sync.Rec = $null
+        Invoke-DDDiagnose $sysDisk
+        Assert-TT ($sync.Rec -is [hashtable]) 'correzioni consigliate prodotte'
+    }
+    Invoke-TT 'Test scrittura + verifica integrita (1 GB)' {
+        $r = Invoke-DDWriteTest $sysDisk 1
+        Assert-TT ($null -ne $r) 'test eseguito'
+        Assert-TT ($r.Bytes -ge 1GB) 'scritto 1 GB'
+        Assert-TT ($r.VerifyErrors -eq 0 -and $r.IoErrors -eq 0) 'nessun errore'
+        Assert-TT (-not (Test-Path "$env:SystemDrive\DiskDoctor_test")) 'file temporaneo cancellato'
+        "scrittura $([math]::Round($r.WriteAvgMBs)) MB/s, 4K $([math]::Round($r.RandIops)) IOPS"
+    }
+    Invoke-TT 'Correzioni + ripristino impostazioni originali' {
+        if (Test-Path $BackupFile) { Remove-Item $BackupFile -Force }
+        $before = @{}
+        foreach ($k in @('HmbAllocationPolicy', 'HostMemoryBufferBytes')) { $before[$k] = Get-DDReg $REG_STORPORT $k }
+        $before['HiberbootEnabled'] = Get-DDReg $REG_POWER 'HiberbootEnabled'
+        Invoke-DDApplyFixes @{ APST = $true; ASPM = $true; Idle = $true; HMB64 = $true; HMBOff = $false; Trim = $false; Fast = $true } $sysDisk
+        Assert-TT ((Get-DDReg $REG_STORPORT 'HmbAllocationPolicy').Value -eq 2) 'HMB policy = 2'
+        Assert-TT ((Get-DDReg $REG_STORPORT 'HostMemoryBufferBytes').Value -eq 67108864) 'HMB = 64 MB'
+        Assert-TT ((Get-DDReg $REG_POWER 'HiberbootEnabled').Value -eq 0) 'Avvio rapido disattivato'
+        Assert-TT (Test-Path $BackupFile) 'backup salvato'
+        Invoke-DDRestore
+        Assert-TT (-not (Test-Path $BackupFile)) 'backup consumato'
+        foreach ($k in @('HmbAllocationPolicy', 'HostMemoryBufferBytes')) {
+            $now = Get-DDReg $REG_STORPORT $k
+            Assert-TT ($now.Exists -eq $before[$k].Exists -and "$($now.Value)" -eq "$($before[$k].Value)") "$k ripristinato"
+        }
+        $now = Get-DDReg $REG_POWER 'HiberbootEnabled'
+        Assert-TT ($now.Exists -eq $before['HiberbootEnabled'].Exists -and "$($now.Value)" -eq "$($before['HiberbootEnabled'].Value)") 'Avvio rapido ripristinato'
+    }
+    Invoke-TT 'Aggiornamenti: confronto versioni' {
+        Assert-TT (Test-DDNewer '1.0.10' '1.0.9') '1.0.10 > 1.0.9'
+        Assert-TT (-not (Test-DDNewer '1.0.0' '1.0.0')) 'stessa versione'
+        Assert-TT (-not (Test-DDNewer '0.9.5' '1.0.0')) 'versione vecchia'
+    }
+    Invoke-TT 'Aggiornamenti: installazione da pacchetto' {
+        $w = Join-Path $env:TEMP ('dd_tt_' + [guid]::NewGuid().ToString('N'))
+        $pkg = Join-Path $w 'pkg'; $dst = Join-Path $w 'app'
+        New-Item -ItemType Directory -Path $pkg, $dst -Force | Out-Null
+        Copy-Item (Join-Path $AppDir 'DiskDoctor.ps1') $pkg
+        Set-Content (Join-Path $pkg 'Leggimi.txt') 'nuova versione'
+        Set-Content (Join-Path $dst 'DiskDoctor.ps1') '# vecchia versione'
+        Compress-Archive -Path (Join-Path $pkg '*') -DestinationPath (Join-Path $w 'DiskDoctor.zip')
+        Install-DDUpdateFromZip (Join-Path $w 'DiskDoctor.zip') $dst
+        Assert-TT ((Get-Item (Join-Path $dst 'DiskDoctor.ps1')).Length -gt 10000) 'programma sostituito'
+        Assert-TT ((Get-Content (Join-Path $dst 'Leggimi.txt') -Raw) -match 'nuova versione') 'file aggiuntivi copiati'
+        Assert-TT (Test-Path (Join-Path $dst 'DiskDoctor.ps1.precedente')) 'copia della versione precedente'
+        # un pacchetto rotto non deve toccare il programma installato
+        Set-Content (Join-Path $pkg 'DiskDoctor.ps1') 'function rotta {'
+        Remove-Item (Join-Path $w 'DiskDoctor.zip')
+        Compress-Archive -Path (Join-Path $pkg '*') -DestinationPath (Join-Path $w 'DiskDoctor.zip')
+        $rejected = $false
+        try { Install-DDUpdateFromZip (Join-Path $w 'DiskDoctor.zip') $dst } catch { $rejected = $true }
+        Assert-TT $rejected 'pacchetto con errori rifiutato'
+        Assert-TT ((Get-Item (Join-Path $dst 'DiskDoctor.ps1')).Length -gt 10000) 'programma intatto dopo pacchetto rotto'
+        Remove-Item $w -Recurse -Force
+    }
+    Invoke-TT 'Aggiornamenti: collegamento a GitHub' {
+        try { $rel = Get-DDLatestRelease $DDRepo; "ultima versione pubblicata: $($rel.Version)" }
+        catch { if ("$($_.Exception.Message)" -match 'Nessuna versione pubblicata') { 'nessuna versione pubblicata ancora' } else { throw } }
+    }
+
+    Out-TT ''
+    if ($script:Fails -eq 0) { Out-TT '=== TUTTI I TEST SUPERATI ===' } else { Out-TT "=== $($script:Fails) TEST FALLITI ===" }
+    try { [IO.File]::WriteAllLines((Join-Path $AppDir 'DiskDoctor_test_report.txt'), [string[]]$script:TestLines, [Text.Encoding]::UTF8) } catch { }
+    $timer.Dispose(); $form.Dispose()
+    exit $script:Fails
+}
 
 try { [Windows.Forms.Application]::EnableVisualStyles(); [void]$form.ShowDialog() }
 catch { [Windows.Forms.MessageBox]::Show("Errore imprevisto:`n$($_.Exception.Message)", 'DiskDoctor') | Out-Null }
